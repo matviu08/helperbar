@@ -43,7 +43,7 @@ public sealed partial class IslandWindow : Window
     private readonly bool musicTest;
     private string[] pageNames = { "Головна", "Музика", "Фокус", "Нотатки", "Вигляд" };
 
-    public IslandWindow(bool smokeTest = false, bool inspectionMode = false, bool musicTest = false, bool dailyTest = false, bool homeTest = false, bool batteryTest = false, bool fullscreenTest = false, bool deviceNoticeTest = false, bool audioOutputTest = false, bool reminderTest = false, bool todoTest = false, bool fileDropTest = false, bool profileTest = false)
+    public IslandWindow(bool smokeTest = false, bool inspectionMode = false, bool musicTest = false, bool dailyTest = false, bool homeTest = false, bool batteryTest = false, bool fullscreenTest = false, bool deviceNoticeTest = false, bool audioOutputTest = false, bool reminderTest = false, bool todoTest = false, bool fileDropTest = false, bool profileTest = false, bool audioLaneTest = false)
     {
         this.smokeTest = smokeTest;
         this.inspectionMode = inspectionMode;
@@ -68,6 +68,7 @@ public sealed partial class IslandWindow : Window
         media.Changed += OnMediaChanged;
         deviceBatteries.Changed += OnDeviceBatteriesChanged;
         stage.Children.Add(surface);
+        InitializeAudioLaneControls();
         Content = stage;
         BuildExpanded();
         InitializeFileDrop();
@@ -97,7 +98,8 @@ public sealed partial class IslandWindow : Window
             CompositionTarget.Rendering += OnRender;
             secondTimer.Tick += OnSecond; secondTimer.Start();
             saveTimer.Tick += (_, _) => { saveTimer.Stop(); SaveNow(); };
-            if (profileTest) await RunProfileIntegrationTest();
+            if (audioLaneTest) await RunAudioLaneIntegrationTest();
+            else if (profileTest) await RunProfileIntegrationTest();
             else if (fileDropTest) await RunFileDropIntegrationTest();
             else if (todoTest) await RunTodoIntegrationTest();
             else if (reminderTest) await RunReminderIntegrationTest();
@@ -114,6 +116,7 @@ public sealed partial class IslandWindow : Window
                 StartFullscreenMonitoring();
                 UpdateDeviceBatteryMonitoring();
                 StartAudioControls();
+                appAudio = new AppAudioService();
                 if (settings.AudioReactive) audio = new AudioSpectrum();
                 await media.StartAsync();
                 if (closed) return;
@@ -127,7 +130,7 @@ public sealed partial class IslandWindow : Window
             secondTimer.Stop(); saveTimer.Stop(); SaveNow();
             fullscreenTimer.Stop(); fullscreenTimer.Tick -= CheckFullscreen;
             CloseAudioOutputs(); outputService?.Dispose();
-            media.Dispose(); audio?.Dispose(); volumeService?.Dispose();
+            media.Dispose(); audio?.Dispose(); mediaAudio.Dispose(); volumeService?.Dispose(); appAudio?.Dispose();
             deviceBatteries.Dispose();
             shortcuts?.Dispose();
             source?.RemoveHook(WindowMessage);
@@ -141,7 +144,9 @@ public sealed partial class IslandWindow : Window
         handle = new WindowInteropHelper(this).Handle;
         source = HwndSource.FromHwnd(handle); source?.AddHook(WindowMessage);
         var style = Native.GetWindowLongPtr(handle, -20).ToInt64();
-        Native.SetWindowLongPtr(handle, -20, new IntPtr(inspectionMode ? (style & ~0x80L) | 0x40000L : style | 0x80L | 0x08000000L));
+        // Inspection exposes the window to UI tools, but compact input must retain
+        // the same non-activating behavior as the user's normal island.
+        Native.SetWindowLongPtr(handle, -20, new IntPtr(inspectionMode ? (style & ~0x80L) | 0x40000L | 0x08000000L : style | 0x80L | 0x08000000L));
         shortcuts = new ShortcutRegistration((id, key) => Native.RegisterHotKey(handle, id, key.Modifiers | 0x4000, key.VirtualKey), id => Native.UnregisterHotKey(handle, id));
         if (Shortcut.TryParse(settings.OpenShortcut, out var openKey)) shortcuts.Set("open", openKey);
         if (Shortcut.TryParse(settings.PetShortcut, out var petKey)) shortcuts.Set("pet", petKey);
@@ -221,6 +226,7 @@ public sealed partial class IslandWindow : Window
 
     private void SetExpanded(bool value, bool activate = true)
     {
+        CloseAppAudioPicker();
         if (!value) { CloseAudioOutputs(); CloseFilesPanel(); }
         if (value && activate && !applyingFullscreen) ShowIslandManually();
         surface.Expanded = value;
@@ -254,7 +260,7 @@ public sealed partial class IslandWindow : Window
         var p = e.GetPosition(stage);
         if (!dragged && (p - origin).Length > 5)
         {
-            dragged = true; stage.ReleaseMouseCapture();
+            dragged = true; stage.ReleaseMouseCapture(); CloseAppAudioPicker();
             dragging = true;
             try { DragMove(); } catch (InvalidOperationException) { }
             finally { dragging = false; }
@@ -291,7 +297,7 @@ public sealed partial class IslandWindow : Window
         if (closed || !IsVisible) { lastFrame = renderClock.Elapsed.TotalSeconds; return; }
         var now = renderClock.Elapsed.TotalSeconds;
         var elapsed = now - lastFrame;
-        var activeMotion = surface.Expanded || Math.Abs(surface.IslandWidth.Target - surface.IslandWidth.Value) > .1 || surface.Time < surface.ToastUntil || audioMotion.Level > .015 || (surface.Mood != "idle" && surface.Mood != "sleepy");
+        var activeMotion = surface.Expanded || Math.Abs(surface.IslandWidth.Target - surface.IslandWidth.Value) > .1 || surface.Time < surface.ToastUntil || audioMotion.Level > .015 || surface.VoiceMeter.Level > .015 || surface.MediaMeter.Level > .015 || (surface.Mood != "idle" && surface.Mood != "sleepy");
         if (elapsed < (settings.ReducedMotion ? 1d / 15 : activeMotion ? 1d / 60 : 1d / 30)) return;
         lastFrame = now;
         var dt = Math.Min(elapsed, .05);
@@ -301,12 +307,14 @@ public sealed partial class IslandWindow : Window
             var over = IsInside(point);
             surface.Pointer(point, over);
             if (!over) hoverArmed = true;
-            if (over && hoverArmed && !surface.Expanded && settings.OpenOnHover && pressPoint == null && !fullscreenQuietApplied && !fileDragActive) hoverTime += dt;
+            if (over && hoverArmed && !surface.Expanded && settings.OpenOnHover && pressPoint == null && !fullscreenQuietApplied && !fileDragActive && appAudioPopup?.IsOpen != true) hoverTime += dt;
             else hoverTime = 0;
             if (hoverTime > .65) { SetExpanded(true); hoverTime = 0; }
         }
         audioMotion.Step(audio?.Snapshot ?? SpectrumFrame.Silent, dt, settings.AudioSensitivity, settings.AudioReactive && !settings.ReducedMotion);
+        UpdateAppAudioFrame(dt);
         surface.Step(dt);
+        PositionAudioLaneControls();
         UpdateMusicFrame();
         expanded.Opacity = Math.Clamp((surface.Open - .22) / .78, 0, 1);
         expanded.RenderTransform = new TranslateTransform(0, (1 - surface.Open) * -7);

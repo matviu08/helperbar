@@ -127,6 +127,7 @@ public sealed partial class IslandWindow
     }
     private void CloseAudioOutputs()
     {
+        CloseAppAudioPicker();
         if (audioOutputsPopup != null) audioOutputsPopup.IsOpen = false;
         audioOutputsPopup = null; audioOutputRows = null; audioOutputHint = null;
     }

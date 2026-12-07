@@ -98,9 +98,10 @@ internal readonly record struct PcmFormat(int Channels, int SampleRate, int Bits
     }
 }
 
-/// <summary>Reads the default render endpoint into an in-memory FFT; never records a file or opens a microphone.</summary>
-public sealed class AudioSpectrum : IDisposable
+/// <summary>In-memory FFT of render audio: one process tree, or the default endpoint for system effects. No microphone or audio files.</summary>
+public sealed partial class AudioSpectrum : IDisposable
 {
+    private readonly AudioProcess? process;
     private readonly CancellationTokenSource stop = new();
     private readonly Thread worker;
     private SpectrumFrame latest = SpectrumFrame.Silent;
@@ -110,8 +111,10 @@ public sealed class AudioSpectrum : IDisposable
     public string? EndpointId => Volatile.Read(ref endpointId);
     public bool Available => Volatile.Read(ref available) == 1;
     public string Status => Volatile.Read(ref status);
-    public AudioSpectrum()
+    public AudioSpectrum() : this(null) { }
+    internal AudioSpectrum(AudioProcess? process)
     {
+        this.process = process;
         worker = new Thread(CaptureLoop) { IsBackground = true, Name = "HelperBar audio spectrum" }; worker.SetApartmentState(ApartmentState.MTA); worker.Start();
     }
     public SpectrumFrame Snapshot
@@ -129,7 +132,7 @@ public sealed class AudioSpectrum : IDisposable
                 catch (Exception ex) when (ex is not OutOfMemoryException)
                 {
                     Volatile.Write(ref available, 0); Volatile.Write(ref latest, SpectrumFrame.Silent);
-                    Volatile.Write(ref status, "Звук недоступний · перепід’єднуємо");
+                    Volatile.Write(ref status, "Звук недоступний · перепід’єднуємо (" + ex.HResult.ToString("X8") + ")");
                     if (stop.Token.WaitHandle.WaitOne(1500)) break;
                 }
             }
@@ -141,15 +144,31 @@ public sealed class AudioSpectrum : IDisposable
         IMMDeviceEnumerator? enumerator = null; IMMDevice? device = null; IAudioClient? client = null; IAudioCaptureClient? capture = null; IntPtr formatPointer = IntPtr.Zero;
         try
         {
-            enumerator = (IMMDeviceEnumerator)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("BCDE0395-E52F-467C-8E3D-C4579291692E"), true)!)!;
-            Check(enumerator.GetDefaultAudioEndpoint(0, 1, out device)); Check(device.GetId(out var deviceId));
-            var clientId = typeof(IAudioClient).GUID; Check(device.Activate(ref clientId, 23, IntPtr.Zero, out var activated)); client = (IAudioClient)activated;
-            Check(client.GetMixFormat(out formatPointer)); var format = PcmFormat.Read(formatPointer);
-            Check(client.Initialize(0, 0x00020000, 1_000_000, 0, formatPointer, IntPtr.Zero)); // shared-mode loopback, 100 ms buffer
+            string? deviceId = null;
+            if (process != null)
+            {
+                if (!process.Alive()) throw new InvalidOperationException("Audio process exited.");
+                client = ActivateProcess(process.Id);
+                // Process loopback supports an explicit shared PCM format; it follows every render endpoint.
+                formatPointer = Marshal.AllocCoTaskMem(18);
+                Marshal.Copy(new byte[18], 0, formatPointer, 18);
+                Marshal.WriteInt16(formatPointer, 1); Marshal.WriteInt16(formatPointer, 2, 2);
+                Marshal.WriteInt32(formatPointer, 4, 44100); Marshal.WriteInt32(formatPointer, 8, 176400);
+                Marshal.WriteInt16(formatPointer, 12, 4); Marshal.WriteInt16(formatPointer, 14, 16);
+            }
+            else
+            {
+                enumerator = (IMMDeviceEnumerator)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("BCDE0395-E52F-467C-8E3D-C4579291692E"), true)!)!;
+                Check(enumerator.GetDefaultAudioEndpoint(0, 1, out device)); Check(device.GetId(out deviceId));
+                var clientId = typeof(IAudioClient).GUID; Check(device.Activate(ref clientId, 23, IntPtr.Zero, out var activated)); client = (IAudioClient)activated;
+                Check(client.GetMixFormat(out formatPointer));
+            }
+            var format = PcmFormat.Read(formatPointer);
+            Check(client.Initialize(0, process != null ? 0x80020000u : 0x00020000u, 1_000_000, 0, formatPointer, IntPtr.Zero));
             Marshal.FreeCoTaskMem(formatPointer); formatPointer = IntPtr.Zero;
             var captureId = typeof(IAudioCaptureClient).GUID; Check(client.GetService(ref captureId, out var service)); capture = (IAudioCaptureClient)service;
             var analyzer = new SpectrumAnalyzer(format.SampleRate); var bytes = new byte[format.BlockAlign * 8192];
-            Check(client.Start()); Volatile.Write(ref endpointId, deviceId); Volatile.Write(ref available, 1); Volatile.Write(ref status, "Системний звук");
+            Check(client.Start()); Volatile.Write(ref endpointId, deviceId); Volatile.Write(ref available, 1); Volatile.Write(ref status, process == null ? "Системний звук" : "Звук застосунку");
             var deviceCheck = Stopwatch.StartNew();
             while (!stop.IsCancellationRequested)
             {
@@ -188,7 +207,11 @@ public sealed class AudioSpectrum : IDisposable
                 if (deviceCheck.ElapsedMilliseconds >= 1500)
                 {
                     IMMDevice? current = null;
-                    try { Check(enumerator.GetDefaultAudioEndpoint(0, 1, out current)); Check(current.GetId(out var currentId)); if (currentId != deviceId) return; }
+                    try
+                    {
+                        if (process != null) { if (!process.Alive()) return; }
+                        else { Check(enumerator!.GetDefaultAudioEndpoint(0, 1, out current)); Check(current.GetId(out var currentId)); if (currentId != deviceId) return; }
+                    }
                     finally { Release(current); }
                     deviceCheck.Restart();
                 }

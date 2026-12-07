@@ -6,7 +6,7 @@ using System.Windows.Media;
 
 namespace HelperBar;
 
-public sealed class IslandSurface : FrameworkElement
+public sealed partial class IslandSurface : FrameworkElement
 {
     public const double StageWidth = 600;
     public const double StageHeight = 510;
@@ -30,7 +30,7 @@ public sealed class IslandSurface : FrameworkElement
     public bool PetOnly { get; set; }
     public MediaTrack Media { get; set; } = new();
     public AudioMotion? Audio { get; set; }
-    public IslandMode CompactMode => IslandState.Resolve(false, time < ToastUntil, PetOnly, TimerRunning, settings.CompactMusic && Media.Available);
+    public IslandMode CompactMode => IslandState.Resolve(false, time < ToastUntil, PetOnly, TimerRunning, settings.CompactMusic && (Media.Available || AudioLanes.Any));
     public IslandMode Mode => Expanded ? IslandMode.Expanded : CompactMode;
     public bool ShowCompactMusic => CompactMode == IslandMode.Music;
     public bool TimerRunning { get; set; }
@@ -132,9 +132,11 @@ public sealed class IslandSurface : FrameworkElement
         if (!notifications.Suspended && ReminderToast is { } reminder && lastReminderShown != reminder.Key)
         { lastReminderShown = reminder.Key; ReminderShown?.Invoke(reminder); }
         var toast = time < ToastUntil;
-        IslandWidth.Target = Mode switch { IslandMode.Expanded => 524, IslandMode.Pet => 136, IslandMode.Notification => DeviceToast != null ? 416 : ReminderToast != null ? 396 : 340, IslandMode.Focus => TimerIsReminder ? 340 : 280, IslandMode.Music => 374, _ => 226 };
-        IslandHeight.Target = Mode switch { IslandMode.Expanded => 398, IslandMode.Pet => 56, IslandMode.Notification when DeviceToast != null || ReminderToast != null => 76, _ => 48 };
-        if (hover && !Expanded) { IslandWidth.Target += 12 * Decoration; IslandHeight.Target += 3 * Decoration; }
+        IslandWidth.Target = Mode switch { IslandMode.Expanded => 524, IslandMode.Pet => 136, IslandMode.Notification => DeviceToast != null ? 416 : ReminderToast != null ? 396 : 340, IslandMode.Focus => TimerIsReminder ? 340 : 280, IslandMode.Music => AudioLanes.Split ? 528 : AudioLanes.Media != null ? 388 : AudioLanes.Voice != null ? 280 : 374, _ => 226 };
+        IslandHeight.Target = Mode switch { IslandMode.Expanded => 398, IslandMode.Pet => 56, IslandMode.Notification when DeviceToast != null || ReminderToast != null => 76, IslandMode.Music when AudioLanes.Any => 50, _ => 48 };
+        audioSplit.Target = !Expanded && ShowCompactMusic && AudioLanes.Split ? 1 : 0;
+        audioSplit.Step(dt, settings.Speed, settings.ReducedMotion);
+        if (hover && !Expanded && !(ShowCompactMusic && AudioLanes.Any)) { IslandWidth.Target += 12 * Decoration; IslandHeight.Target += 3 * Decoration; }
         Expansion.Target = Expanded ? 1 : 0;
         hoverAmount.Target = hover ? 1 : 0;
         IslandWidth.Step(dt, settings.Speed, settings.ReducedMotion);
@@ -145,9 +147,9 @@ public sealed class IslandSurface : FrameworkElement
         hoverAmount.Step(dt, settings.Speed, settings.ReducedMotion);
         gazeX.Step(dt, 1, settings.ReducedMotion); gazeY.Step(dt, 1, settings.ReducedMotion);
         squish.Step(dt, settings.Speed, settings.ReducedMotion);
-        if (idleSleeping && (Audio?.Level ?? 0) > .1) React("curious", .8);
+        if (idleSleeping && EyeAudioLevel > .1) React("curious", .8);
         if (time > moodUntil && mood != "idle") mood = "idle";
-        if (mood == "idle" && !Expanded && time - lastPointerMove > 22 && !settings.ReducedMotion && (Audio?.Level ?? 0) < .04)
+        if (mood == "idle" && !Expanded && time - lastPointerMove > 22 && !settings.ReducedMotion && EyeAudioLevel < .04)
         {
             mood = "sleepy"; idleSleeping = true; moodUntil = double.PositiveInfinity;
         }
@@ -168,12 +170,12 @@ public sealed class IslandSurface : FrameworkElement
         var x = (StageWidth - w) / 2;
         const double y = 16;
         var reaction = Math.Exp(-Math.Max(0, time - rippleAt) * 2.7) * 7;
-        var sound = settings.AudioReactive && !settings.ReducedMotion ? Audio?.Level ?? 0 : 0;
-        var bass = settings.AudioReactive && !settings.ReducedMotion ? Audio?.Bass ?? 0 : 0;
+        var sound = settings.AudioReactive && !settings.ReducedMotion && !ScopedAudio ? Audio?.Level ?? 0 : 0;
+        var bass = settings.AudioReactive && !settings.ReducedMotion && !ScopedAudio ? Audio?.Bass ?? 0 : 0;
         var liquid = settings.Liquid ? (1.0 + hoverAmount.Value * 1.8 + reaction + (bass * 6 + sound * 2) * settings.EdgeIntensity) * (1 - open * .86) * Decoration : 0;
         reaction *= Decoration;
         BodyRect = new Rect(x, y, w, h);
-        BodyGeometry = Shape(BodyRect, 25 + open * 7, liquid);
+        BodyGeometry = AudioBody(BodyRect, 25 + open * 7, liquid);
 
         for (var i = 7; i >= 1; i--)
         {
@@ -185,6 +187,7 @@ public sealed class IslandSurface : FrameworkElement
             var accent = DeviceToast?.Kind == DeviceNoticeKind.LowBattery ? (Color)ColorConverter.ConvertFromString("#F0B386") : Media.ArtworkColor ?? AccentColor;
             for (var i = 3; i >= 1; i--) dc.DrawGeometry(null, new Pen(Brush(Color.FromArgb((byte)Math.Clamp((reaction * 2 + hoverAmount.Value * 5 * Decoration + sound * 22 * settings.GlowIntensity) / i, 0, 40), accent.R, accent.G, accent.B)), i * 3), BodyGeometry);
         }
+        DrawLaneGlow(dc);
         dc.DrawGeometry(Brush((Color)ColorConverter.ConvertFromString(settings.Body)), new Pen(Brush("#303137"), 1), BodyGeometry);
         dc.PushClip(BodyGeometry);
         var sheen = new LinearGradientBrush(Color.FromArgb(16, 255, 255, 255), Colors.Transparent, 90);
@@ -224,6 +227,7 @@ public sealed class IslandSurface : FrameworkElement
                 else if (ReminderToast is { } reminderNotice) DrawReminderNotice(dc, reminderNotice, new Rect(x + 65, y + 12, Math.Max(1, w - 85), 52));
                 else DrawText(dc, Toast, new Point(x + 65, y + 15), 12, Brush("#F1EFF8"), false, w - 85);
             }
+            else if (ShowCompactMusic && AudioLanes.Any) DrawAppAudio(dc);
             else if (ShowCompactMusic)
             {
                 var cover = new Rect(x + 59, y + 9, 30, 30);
@@ -324,7 +328,7 @@ public sealed class IslandSurface : FrameworkElement
         var blinkAge = time - blinkStart;
         var blink = blinkAge >= 0 && blinkAge < .19 ? 1 - Math.Sin(blinkAge / .19 * Math.PI) * .96 : 1;
         dc.PushTransform(new TranslateTransform(center.X, center.Y + breathing));
-        var soundBounce = settings.AudioReactive && !settings.ReducedMotion ? (Audio?.Bass ?? 0) * .08 * settings.EyeIntensity : 0;
+        var soundBounce = EyeAudioBass * .08 * settings.EyeIntensity;
         dc.PushTransform(new ScaleTransform(scale * (2 - squish.Value) * (1 - soundBounce * .5), scale * squish.Value * (1 + soundBounce)));
         for (var i = 0; i < 2; i++)
         {

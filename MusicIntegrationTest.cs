@@ -71,6 +71,12 @@ internal sealed class MediaFixture : IDisposable
         display.MusicProperties.AlbumTitle = "Перевірка інтеграції";
         display.Thumbnail = alternate ? secondCover : firstCover; display.Update();
     }
+    internal void PublishCopyMetadata(string title, string artist)
+    {
+        controls.DisplayUpdater.MusicProperties.Title = title;
+        controls.DisplayUpdater.MusicProperties.Artist = artist;
+        controls.DisplayUpdater.Update();
+    }
     private void UpdateTimeline()
     {
         controls.PlaybackStatus = player.PlaybackSession.PlaybackState == MediaPlaybackState.Playing ? MediaPlaybackStatus.Playing : MediaPlaybackStatus.Paused;
@@ -104,10 +110,14 @@ public sealed partial class IslandWindow
         var directory = Path.Combine(AppContext.BaseDirectory, "qa"); Directory.CreateDirectory(directory);
         var report = new List<string>();
         using var fixture = new MediaFixture();
+        var originalClipboardWriter = writeMusicClipboard;
+        string? copied = null; var copyWrites = 0;
+        writeMusicClipboard = text => { copied = text; copyWrites++; };
+        void CopyTrack() => musicCopy!.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
         void Check(bool condition, string text) { if (!condition) throw new InvalidOperationException(text); report.Add("PASS " + text); }
         try
         {
-            audio = new AudioSpectrum(); await media.StartAsync(); await fixture.StartAsync(directory);
+            audio = new AudioSpectrum(); appAudio = new AppAudioService(true); await media.StartAsync(); await fixture.StartAsync(directory);
             for (var attempt = 0; attempt < 30 && (!media.Track.Artist.Contains("тестовий сигнал") || media.Track.Artwork == null); attempt++)
             {
                 var source = media.Sources.FirstOrDefault(s => s.Id.Contains("helperbar", StringComparison.OrdinalIgnoreCase));
@@ -122,7 +132,15 @@ public sealed partial class IslandWindow
             var maximum = 0f; var changes = 0; var last = -1f;
             for (var i = 0; i < 35; i++) { await Task.Delay(50); var frame = audio.Snapshot; maximum = Math.Max(maximum, frame.Level); if (Math.Abs(frame.Level - last) > .01) changes++; last = frame.Level; }
             Check(maximum > .01 && changes > 4, "Live loopback audio drives changing spectrum values");
+            for (var i = 0; i < 60 && musicMotion.Level < .02; i++) await Task.Delay(80);
+            Check(mediaAudio.Available && musicMotion.Level > .02, "The selected media session also drives its independent full-player spectrum");
             SwitchPage("Музика"); SetExpanded(true); await Task.Delay(700); Capture(Path.Combine(directory, "music-playing.png"));
+            CopyTrack();
+            Check(copied == "HelperBar · тестовий сигнал — Local waves" && musicAlbum!.Text == "Скопійовано", "Copy uses the displayed real session and shows success only after the clipboard writer returns");
+            Check(musicCopy!.ToolTip?.ToString() == "Скопіювати трек", "Copy button has the requested tooltip");
+            await Task.Delay(100); Capture(Path.Combine(directory, "music-copy-success.png"));
+            await Task.Delay(1750);
+            Check(musicAlbum!.Text != "Скопійовано", "Copy confirmation expires after a short interval without leaving stale feedback");
             SetExpanded(false); await Task.Delay(700); Capture(Path.Combine(directory, "music-compact.png"));
             Check(await media.CommandAsync("toggle"), "Targeted media-session pause command is accepted");
             await Task.Delay(700); await media.RefreshAsync(); Check(!media.Track.Playing && fixture.PlaybackState == MediaPlaybackState.Paused, "Pause updates both the actual player and the island");
@@ -137,6 +155,8 @@ public sealed partial class IslandWindow
             Check(await media.CommandAsync("next"), "Targeted next-track command is accepted");
             for (var i = 0; i < 20 && media.Track.Title != "Second light"; i++) { await Task.Delay(250); await media.RefreshAsync(); }
             Check(media.Track.Title == "Second light" && media.Track.Artwork != oldArtwork, "Track change replaces title and artwork without stale results");
+            CopyTrack();
+            Check(copied == "HelperBar · тестовий сигнал — Second light", "The same copy button uses the new real track after Next");
             Check(await media.CommandAsync("toggle"), "Resume command is accepted"); await Task.Delay(700); await media.RefreshAsync(); Check(media.Track.Playing, "Resuming updates the playing state");
             Capture(Path.Combine(directory, "music-next-track.png"));
             SwitchPage("Головна"); await Task.Delay(400);
@@ -147,9 +167,49 @@ public sealed partial class IslandWindow
             Capture(Path.Combine(directory, "home-live-music.png"));
             SwitchPage("Музика"); await Task.Delay(200);
             Check(!media.Track.Playing && musicPlay!.Content.ToString() == "▶", "Full music page retains the pause state set from home");
+            // Feed the same notification path as a source selection. Keep the service's
+            // previous track intact: the copy action must use what the card now shows.
+            var otherSource = media.Track with { SourceId = "copy-fixture-other", Source = "Інший плеєр", Title = "  Нова пісня  ", Artist = "  Інший виконавець  " };
+            OnMediaChanged(otherSource); CopyTrack();
+            Check(copied == "Інший виконавець — Нова пісня" && musicTitle!.Text == otherSource.Title, "A source-change notification copies the newly displayed source rather than the service's previous snapshot");
+            OnMediaChanged(otherSource with { SourceId = "copy-fixture-third" });
+            Check(musicCopyFeedback == null, "Changing source clears the previous confirmation even for identical title and artist");
+            OnMediaChanged(media.Track);
+            async Task ReadMetadata(string title, string artist)
+            {
+                fixture.PublishCopyMetadata(title, artist);
+                for (var i = 0; i < 40; i++)
+                {
+                    await Task.Delay(100); await media.RefreshAsync();
+                    if (media.Track.Title == (string.IsNullOrWhiteSpace(title) ? "Без назви" : title) &&
+                        media.Track.TitleIsFallback == string.IsNullOrWhiteSpace(title) && media.Track.ArtistIsFallback == string.IsNullOrWhiteSpace(artist)) return;
+                }
+                throw new TimeoutException("Copy-test media metadata was not published.");
+            }
+            await ReadMetadata("Тільки назва", ""); CopyTrack();
+            Check(copied == "Тільки назва" && media.Track.ArtistIsFallback, "A real session without an artist copies only its title, never the player-name placeholder");
+            await ReadMetadata("  ", "Виконавець"); var beforeEmptyCopy = copyWrites; CopyTrack();
+            Check(!musicCopy!.IsEnabled && copyWrites == beforeEmptyCopy && musicCopyFeedback == null, "A real session without a title disables copy and never copies the display placeholder");
+            await ReadMetadata("Без назви", ""); CopyTrack();
+            Check(musicCopy!.IsEnabled && copied == "Без назви", "A genuine title matching the placeholder remains copyable");
+            writeMusicClipboard = _ => throw new System.Runtime.InteropServices.COMException("Synthetic clipboard contention");
+            CopyTrack();
+            Check(musicAlbum!.Text.Contains("Буфер зайнятий") && musicAlbum.Text != "Скопійовано", "Clipboard contention gives retry feedback instead of a false success");
+            writeMusicClipboard = text => { copied = text; copyWrites++; };
+            var longTrack = media.Track with { Title = new string('W', 200), Artist = "Виконавець" };
+            OnMediaChanged(longTrack); stage.UpdateLayout();
+            var titleBounds = new Rect(musicTitle!.TranslatePoint(new Point(), musicCard), musicTitle.RenderSize);
+            var copyBounds = new Rect(musicCopy!.TranslatePoint(new Point(), musicCard), musicCopy.RenderSize);
+            Check(copyBounds.Right <= musicCard!.ActualWidth && titleBounds.Right <= copyBounds.Left && musicCopy.ActualWidth == 26,
+                "Long track titles trim without covering the compact copy button");
+            Capture(Path.Combine(directory, "music-copy-long-title.png"));
+            OnMediaChanged(new MediaTrack()); var beforeNoSession = copyWrites; CopyTrack();
+            Check(!musicCopy.IsEnabled && copyWrites == beforeNoSession, "The no-session empty state cannot copy instructional placeholder text");
+            OnMediaChanged(media.Track);
+            report.Add("INFO Clipboard writes were intercepted in UI checks so the user's clipboard was not replaced; source-change notifications and real Windows metadata updates were both covered.");
         }
         catch (Exception ex) { report.Add("FAIL " + ex); Environment.ExitCode = 1; }
-        finally { File.WriteAllLines(Path.Combine(directory, "music-integration.txt"), report); Close(); }
+        finally { writeMusicClipboard = originalClipboardWriter; File.WriteAllLines(Path.Combine(directory, "music-integration.txt"), report); Close(); }
     }
 }
 

@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
@@ -18,8 +19,14 @@ public sealed partial class IslandWindow
     private TextBlock? volumePercent;
     private bool updatingVolume, notifyVolume;
     private readonly AudioMotion audioMotion = new();
+    private readonly AppSpectrum mediaAudio = new();
+    private readonly AudioMotion musicMotion = new();
     private TextBlock? musicTitle, musicArtist, musicAlbum, musicElapsed, musicDuration, musicStatus, coverPlaceholder;
-    private Button? musicPlay, musicPrevious, musicNext, musicSource;
+    private Button? musicPlay, musicPrevious, musicNext, musicSource, musicCopy;
+    private MediaTrack displayedMusicTrack = new();
+    private Action<string> writeMusicClipboard = Clipboard.SetText;
+    private string? musicCopyFeedback;
+    private double musicCopyFeedbackUntil;
     private Image? musicCover;
     private Border? musicCard;
     private Slider? musicSeek;
@@ -42,11 +49,22 @@ public sealed partial class IslandWindow
         musicSource = Ui.Button("Очікуємо плеєр", ShowMusicSources, "Вибрати плеєр");
         musicSource.FontSize = 9; musicSource.Padding = new Thickness(7, 2, 7, 2); musicSource.MinHeight = 20; musicSource.HorizontalAlignment = HorizontalAlignment.Left;
         musicSource.Background = Ui.Brush("#272331"); musicSource.BorderThickness = new Thickness(0);
-        musicTitle = Ui.Text(track.Title, 18, "#F5F0FC", true); musicTitle.TextWrapping = TextWrapping.NoWrap; musicTitle.TextTrimming = TextTrimming.CharacterEllipsis; musicTitle.Margin = new Thickness(0, 5, 0, 0);
+        musicTitle = Ui.Text(track.Title, 18, "#F5F0FC", true); musicTitle.TextWrapping = TextWrapping.NoWrap; musicTitle.TextTrimming = TextTrimming.CharacterEllipsis;
+        var titleRow = new Grid { Margin = new Thickness(0, 5, 0, 0), HorizontalAlignment = HorizontalAlignment.Left };
+        titleRow.ColumnDefinitions.Add(new ColumnDefinition());
+        titleRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        titleRow.Children.Add(musicTitle);
+        musicCopy = Ui.Button("\uE8C8", CopyDisplayedTrack, "Скопіювати трек", scaleOnHover: false);
+        musicCopy.FontFamily = new FontFamily("Segoe MDL2 Assets"); musicCopy.FontSize = 12;
+        musicCopy.Width = musicCopy.Height = musicCopy.MinHeight = 26; musicCopy.Padding = new Thickness(0);
+        musicCopy.Margin = new Thickness(6, 0, 0, 0); musicCopy.BorderThickness = new Thickness(0);
+        musicCopy.Background = Ui.Brush("#30283D"); musicCopy.Foreground = Ui.Brush("#CDB9E6");
+        ToolTipService.SetShowOnDisabled(musicCopy, true);
+        Grid.SetColumn(musicCopy, 1); titleRow.Children.Add(musicCopy);
         musicArtist = Ui.Text(track.Artist, 12, "#B8ADCA"); musicArtist.TextWrapping = TextWrapping.NoWrap; musicArtist.TextTrimming = TextTrimming.CharacterEllipsis; musicArtist.Margin = new Thickness(0, 3, 0, 0);
         musicAlbum = Ui.Text("", 10, "#83788F"); musicAlbum.TextWrapping = TextWrapping.NoWrap; musicAlbum.TextTrimming = TextTrimming.CharacterEllipsis; musicAlbum.Margin = new Thickness(0, 3, 0, 0);
-        var metadata = Ui.Column(musicSource, musicTitle, musicArtist, musicAlbum); Grid.SetColumn(metadata, 2); hero.Children.Add(metadata);
-        musicSpectrum = new SpectrumView { Height = 26, Motion = audioMotion, Margin = new Thickness(0, 7, 0, 1) };
+        var metadata = Ui.Column(musicSource, titleRow, musicArtist, musicAlbum); Grid.SetColumn(metadata, 2); hero.Children.Add(metadata);
+        musicSpectrum = new SpectrumView { Height = 26, Motion = musicMotion, Margin = new Thickness(0, 7, 0, 1) };
         musicSeek = new Slider { Minimum = 0, Maximum = 1, Height = 18, SmallChange = .01, LargeChange = .05 };
         System.Windows.Automation.AutomationProperties.SetName(musicSeek, "Позиція треку");
         musicSeek.PreviewMouseLeftButtonDown += (_, _) => musicSeeking = true;
@@ -96,7 +114,8 @@ public sealed partial class IslandWindow
     {
         CloseAudioOutputs(); musicOutput = null;
         musicTitle = musicArtist = musicAlbum = musicElapsed = musicDuration = musicStatus = coverPlaceholder = null;
-        musicPlay = musicPrevious = musicNext = musicSource = null; musicCover = null; musicCard = null; musicSeek = null; musicSpectrum = null; musicSeeking = false; displayedCover = null; displayedCoverColor = null;
+        musicPlay = musicPrevious = musicNext = musicSource = musicCopy = null; musicCover = null; musicCard = null; musicSeek = null; musicSpectrum = null; musicSeeking = false; displayedCover = null; displayedCoverColor = null;
+        displayedMusicTrack = new(); musicCopyFeedback = null;
         volumeSlider = null; volumeMute = null; volumePercent = null;
     }
 
@@ -104,14 +123,19 @@ public sealed partial class IslandWindow
     {
         if (closed) return;
         surface.Media = track;
-        UpdateMusicCard();
+        UpdateMusicCard(track);
         UpdateHomeMusic();
     }
 
-    private void UpdateMusicCard()
+    private void UpdateMusicCard(MediaTrack? current = null)
     {
         if (musicTitle == null) return;
-        var track = media.Track;
+        var track = current ?? media.Track;
+        if (displayedMusicTrack.SourceId != track.SourceId || displayedMusicTrack.Title != track.Title ||
+            displayedMusicTrack.Artist != track.Artist || displayedMusicTrack.CopyText != track.CopyText)
+            musicCopyFeedback = null;
+        displayedMusicTrack = track;
+        musicCopy!.IsEnabled = track.CopyText != null;
         musicTitle.Text = track.Title; musicTitle.ToolTip = track.Title;
         musicArtist!.Text = track.Artist; musicArtist.ToolTip = track.Artist;
         musicAlbum!.Text = track.Available ? (track.Album.Length > 0 ? track.Album : track.Playing ? "Зараз грає" : "На паузі") : "Обкладинка й назва з’являться автоматично";
@@ -135,11 +159,35 @@ public sealed partial class IslandWindow
             musicPlay.Background = new SolidColorBrush(tint); musicSpectrum!.Color = tint;
         }
         UpdateMusicFrame();
+        UpdateMusicCopyFeedback();
+    }
+
+    private void CopyDisplayedTrack()
+    {
+        // Read the current rendered snapshot at click time, never a track captured
+        // when the button was created or a different automatically selected session.
+        if (displayedMusicTrack.CopyText is not { } text) return;
+        try { writeMusicClipboard(text); musicCopyFeedback = "Скопійовано"; }
+        catch (ExternalException) { musicCopyFeedback = "Буфер зайнятий. Спробуй ще раз."; }
+        musicCopyFeedbackUntil = renderClock.Elapsed.TotalSeconds + (musicCopyFeedback == "Скопійовано" ? 1.6 : 2.5);
+        UpdateMusicCopyFeedback();
+    }
+
+    private void UpdateMusicCopyFeedback()
+    {
+        if (musicAlbum == null || musicCopy == null) return;
+        if (renderClock.Elapsed.TotalSeconds >= musicCopyFeedbackUntil) musicCopyFeedback = null;
+        var track = displayedMusicTrack;
+        musicAlbum.Text = musicCopyFeedback ?? (track.Available ? (track.Album.Length > 0 ? track.Album : track.Playing ? "Зараз грає" : "На паузі") : "Обкладинка й назва з’являться автоматично");
+        musicAlbum.Foreground = Ui.Brush(musicCopyFeedback == "Скопійовано" ? "#CDB9E6" : "#83788F");
+        musicCopy.Content = musicCopyFeedback == "Скопійовано" ? "\uE73E" : "\uE8C8";
+        System.Windows.Automation.AutomationProperties.SetItemStatus(musicCopy, musicCopyFeedback ?? "");
     }
 
     private void UpdateMusicFrame()
     {
         if (musicElapsed == null) return;
+        if (musicCopyFeedback != null && renderClock.Elapsed.TotalSeconds >= musicCopyFeedbackUntil) UpdateMusicCopyFeedback();
         var track = media.Track;
         if (!musicSeeking)
         {
@@ -150,7 +198,7 @@ public sealed partial class IslandWindow
             updatingMusic = false;
         }
         musicDuration!.Text = track.Duration > TimeSpan.Zero ? MediaTrack.FormatTime(track.Duration) : track.Available ? "Наживо" : "—";
-        musicStatus!.Text = settings.AudioReactive ? (audio?.Available == true ? (audioMotion.Level > .015 ? "●  Звук наживо" : "Тиша") : audio?.Status ?? "Звук вимкнено") : "Анімацію вимкнено";
+        musicStatus!.Text = settings.ReducedMotion ? "Зменшений рух" : settings.AudioReactive ? (mediaAudio.Available ? (musicMotion.Level > .015 ? "●  Звук наживо · " + (surface.AudioLanes.Media?.Name ?? "") : "Тиша") : mediaAudio.Status) : "Анімацію вимкнено";
         musicSpectrum!.ReducedMotion = settings.ReducedMotion; musicSpectrum.Intensity = settings.SpectrumIntensity; musicSpectrum.InvalidateVisual();
     }
 

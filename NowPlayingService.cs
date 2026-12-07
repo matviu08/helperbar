@@ -18,6 +18,10 @@ public sealed record MediaTrack
     public bool Available { get; init; }
     public string Title { get; init; } = "Тут житиме твоя музика";
     public string Artist { get; init; } = "Увімкни трек у YouTube Music або Spotify";
+    public bool TitleIsFallback { get; init; }
+    public bool ArtistIsFallback { get; init; }
+    public string? CopyText => !Available || TitleIsFallback || string.IsNullOrWhiteSpace(Title) ? null :
+        ArtistIsFallback || string.IsNullOrWhiteSpace(Artist) ? Title.Trim() : Artist.Trim() + " — " + Title.Trim();
     public string Album { get; init; } = "";
     public string Source { get; init; } = "Очікуємо плеєр";
     public string SourceId { get; init; } = "";
@@ -113,6 +117,7 @@ public sealed class NowPlayingService : IDisposable
                 {
                     Available = true, Title = string.IsNullOrWhiteSpace(properties.Title) ? "Без назви" : properties.Title,
                     Artist = string.IsNullOrWhiteSpace(properties.Artist) ? SourceName(selected.SourceAppUserModelId) : properties.Artist,
+                    TitleIsFallback = string.IsNullOrWhiteSpace(properties.Title), ArtistIsFallback = string.IsNullOrWhiteSpace(properties.Artist),
                     Album = properties.AlbumTitle ?? "", Source = SourceName(selected.SourceAppUserModelId), SourceId = selected.SourceAppUserModelId,
                     Artwork = artwork, ArtworkColor = color
                 };

@@ -127,7 +127,7 @@ public sealed partial class IslandWindow
     private FrameworkElement MusicPreferences() => Ui.Column(
         SettingsGroup("Відображення",
             Ui.Toggle("Музика у згорнутому острові", settings.CompactMusic, value => { settings.CompactMusic = value; Persist(); }),
-            Ui.Toggle("Анімація від системного звуку", settings.AudioReactive, value =>
+            Ui.Toggle("Анімація від звуку", settings.AudioReactive, value =>
             {
                 settings.AudioReactive = value;
                 if (value) { if (!smokeTest) audio ??= new AudioSpectrum(); } else { audio?.Dispose(); audio = null; }
