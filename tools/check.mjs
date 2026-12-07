@@ -15,7 +15,7 @@ for (const [tag] of downloads) {
   const href = tag.match(/href="([^"]+)"/)?.[1];
   const url = new URL(href);
   assert.equal(url.origin, 'https://github.com', 'Installer must come from GitHub');
-  assert.equal(url.pathname, '/matviu08/helperbar/releases/download/v0.13.1/HelperBar-Setup-x64.exe', 'Download must match the displayed release');
+  assert.equal(url.pathname, '/matviu08/helperbar/releases/download/v0.14.3/HelperBar-Setup-x64.exe', 'Download must match the displayed release');
   assert(!/\bdisabled\b|aria-disabled="true"/.test(tag), 'Installer links must be enabled');
   const description = tag.match(/aria-describedby="([^"]+)"/)?.[1];
   assert(ids.includes(description), 'Each download needs an accessible requirements description');
